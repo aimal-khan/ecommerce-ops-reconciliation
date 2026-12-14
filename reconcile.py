@@ -46,8 +46,11 @@ def reconcile(orders, stock):
 
     remaining = stock.set_index("sku").available.to_dict()
     duplicates = set(orders.loc[orders.line_id.duplicated(), "line_id"])
-    decisions = []
+    decisions, balances = [], []
+    orders = orders[["line_id", "sku", "units", "status"]].copy()
+    stock = stock[["sku", "available", "listed", "cost_cents", "price_cents"]].copy()
     for row in orders.itertuples():
+        balances.append(remaining.get(row.sku))
         if row.line_id in duplicates:
             result = "Review duplicate"
         elif row.status != "paid":
@@ -61,12 +64,21 @@ def reconcile(orders, stock):
             result = "Ready"
         decisions.append(result)
     orders["decision"] = decisions
+    orders["stock_before"] = pd.array(balances, dtype="Int64")
+    orders["units_short"] = (orders.units - orders.stock_before).where(orders.decision == "Short stock")
+    orders["next_step"] = orders.decision.map({
+        "Ready": "Release for picking", "Skip": "No allocation",
+        "Unknown SKU": "Verify SKU mapping", "Review duplicate": "Confirm line ID with source",
+        "Short stock": "Check replenishment date"})
     stock["after_allocation"] = stock.sku.map(remaining)
     stock["stock_gap"] = stock.listed - stock.available
     # Round up to the next cent to preserve a 20% margin after a 10% sales fee.
     stock["floor_cents"] = (stock.cost_cents * 100 + 69) // 70
-    stock["action"] = "Keep"
-    stock.loc[stock.price_cents < stock.floor_cents, "action"] = "Review price"
+    stock["cost_cut_cents"] = (stock.cost_cents - stock.price_cents * 70 // 100).clip(lower=0)
+    stock["stock_action"] = stock.stock_gap.map(
+        lambda gap: "Reduce listing" if gap > 0 else "Verify surplus" if gap < 0 else "Matched")
+    stock["price_action"] = "Keep"
+    stock.loc[stock.price_cents < stock.floor_cents, "price_action"] = "Review price"
     holds = orders.loc[~orders.decision.isin(["Ready", "Skip"])]
     return {"Exceptions": holds, "Orders": orders, "Inventory": stock}
 
@@ -88,31 +100,64 @@ def export(tables, path):
                 ("Order lines", len(orders)), ("Ready to fulfill", int((orders.decision == "Ready").sum())),
                 ("Held for review", len(tables["Exceptions"])), ("Skipped", int((orders.decision == "Skip").sum())),
                 ("Stock discrepancies", int((stock.stock_gap != 0).sum())),
-                ("Prices below floor", int((stock.action == "Review price").sum()))]
+                ("Prices below floor", int((stock.price_action == "Review price").sum()))]
             summary = book.add_worksheet("Summary")
-            summary.set_column("A:A", 31)
-            summary.set_column("B:B", 48)
-            summary.merge_range("A1:B1", "Order and inventory review", title)
-            summary.set_row(0, 32)
+            summary.hide_gridlines(2)
+            summary.set_column("A:A", 30)
+            summary.set_column("B:B", 12)
+            summary.set_column("C:C", 55)
+            summary.set_landscape()
+            summary.fit_to_pages(1, 1)
+            summary.set_margins(.3, .3, .3, .3)
+            summary.merge_range("A1:C1", "   Fulfillment   /   Order and inventory review", title)
+            summary.set_row(0, 38)
+            summary.write_row("A2", ["  Batch overview", "  Count", "  Review guide"], label)
+            summary.set_row(1, 24)
+            def band(color, bold=False):
+                return book.add_format(dict(bg_color=color, font_color="#153047", bold=bold,
+                                            valign="vcenter", indent=1, font_size=11))
+            plain, stripe, attention = band("#F1F5F9"), band("#E1EDF1"), band("#FFE8C2", True)
+            hints = ["Orders in file sequence", "Release reserved units for picking",
+                     "See Exceptions for the next step", "Shipped, cancelled or returned",
+                     "Compare listed and available units", "Check supplier costs or revise prices"]
             for i, (name, count) in enumerate(metrics, 2):
-                summary.write(i, 0, name, label)
-                summary.write(i, 1, count)
-            summary.write("A11", "Price rule", label)
-            summary.write("B11", "10% fee and 20% target margin. Prices in cents.")
-            summary.write("A12", "Stock gap", label)
-            summary.write("B12", "Listed minus available before allocation.")
+                fmt = stripe if i % 2 else plain
+                summary.set_row(i, 26)
+                summary.write(i, 0, name, fmt)
+                summary.write(i, 1, count, attention if count and i in (4, 6, 7) else fmt)
+                summary.write(i, 2, hints[i-2], fmt)
+            summary.write_row("A10", ["  Held lines", "  Count", "  Next step"], label)
+            summary.set_row(9, 24)
+            for i, reason in enumerate(["Short stock", "Review duplicate", "Unknown SKU"], 10):
+                subset = orders[orders.decision == reason]
+                summary.set_row(i, 25)
+                summary.write_row(i, 0, [reason, len(subset), subset.next_step.iloc[0] if len(subset) else "Clear"],
+                                  stripe if i % 2 else plain)
+            summary.merge_range("A15:C15", "  Pricing   /   10% sales fee   •   20% target margin   •   All amounts in cents", label)
+            summary.set_row(14, 24)
+            summary.merge_range("A16:C16", "Cost cut = unit cost reduction needed to keep the current selling price at target margin.", plain)
+            summary.set_row(15, 26)
             for name, frame in tables.items():
+                if len(frame) > 1048575:
+                    raise ValueError("Batch exceeds Excel row limit")
                 frame.to_excel(writer, sheet_name=name, index=False, header=False, startrow=1)
                 sheet = writer.sheets[name]
+                sheet.set_landscape()
+                sheet.fit_to_pages(1, 0)
+                sheet.repeat_rows(0)
+                sheet.set_column(0, len(frame.columns)-1, 18)
+                if "next_step" in frame:
+                    sheet.set_column("H:H", 32)
                 sheet.freeze_panes(1, 1)
                 sheet.write_row(0, 0, frame.columns.tolist(), label)
                 sheet.set_row(0, 24)
-                sheet.set_column(0, len(frame.columns)-1, 21)
+
                 if frame.empty:
                     continue
                 sheet.autofilter(0, 0, len(frame), len(frame.columns)-1)
-                for col, rule in [("stock_gap", dict(type="cell", criteria="!=", value=0)),
-                                  ("action", dict(type="text", criteria="containing", value="Review"))]:
+                for col, rule in [("units_short", dict(type="cell", criteria=">", value=0)),
+                                  ("stock_gap", dict(type="cell", criteria="!=", value=0)),
+                                  ("price_action", dict(type="text", criteria="containing", value="Review"))]:
                     if col in frame:
                         j = frame.columns.get_loc(col)
                         sheet.conditional_format(1, j, len(frame), j, {**rule, "format": flag})
