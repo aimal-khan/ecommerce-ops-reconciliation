@@ -1,0 +1,14 @@
+line_id,sku,units,status
+001,A100,4,paid
+002,A100,3,paid
+003,B200,2,paid
+003,B200,2,paid
+004,B200,1,paid
+005,C300,1,cancelled
+006,D400,1,returned
+007,X900,2,paid
+008,B200,4,shipped
+009,C300,1,paid
+010,D400,3,paid
+011,E500,2,paid
+012,E500,1,paid

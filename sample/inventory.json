@@ -1,0 +1,7 @@
+[
+  {"sku":"A100","available":5,"listed":8,"cost_cents":1600,"price_cents":2100},
+  {"sku":"B200","available":8,"listed":8,"cost_cents":800,"price_cents":1200},
+  {"sku":"C300","available":0,"listed":1,"cost_cents":1000,"price_cents":1350},
+  {"sku":"D400","available":4,"listed":4,"cost_cents":1200,"price_cents":1600},
+  {"sku":"E500","available":3,"listed":3,"cost_cents":1500,"price_cents":2250}
+]
